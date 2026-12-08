@@ -4,8 +4,8 @@ import { OAuthError, type OAuthProvider } from "@cloudflare/workers-oauth-provid
  * Phase 2 slot. The MVP does not mount this provider: claude.ai and ChatGPT need
  * a consent page and a KV namespace, and the owner asked for bearer tokens first.
  *
- * When OAUTH_KV is bound, index.ts can fall through to `createOAuthProvider(env).fetch`
- * for requests that are not `rly_…` bearer tokens. Grant props are the agent the
+ * Once OAUTH_KV is bound and a provider is built from `oauthProviderOptions`, index.ts can
+ * fall through to it for requests that are not `rly_…` bearer tokens. Grant props are the agent the
  * owner picked on the consent page. A refresh checks the hub and drops the grant
  * if that agent was revoked — the same idea as Draften's `checkGrantOnRefresh`.
  */

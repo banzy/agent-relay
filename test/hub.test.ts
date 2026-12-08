@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 
+import { pairThread } from "../src/address";
 import { mintAgentToken, mintOwnerKey, sha256Hex } from "../src/crypto";
 import type { Hub, SendResult } from "../src/hub";
 import { LIMITS, NOT_FOUND } from "../src/limits";
@@ -502,23 +503,24 @@ describe("limits under concurrent cross-owner sends", () => {
     expect(tally(results)).toEqual({ ok: LIMITS.perMinute, rate_limited: 40 - LIMITS.perMinute });
   });
 
-  it("holds the thread budget across recipient owners", async () => {
-    const recipients = ["r1", "r2"];
-    const x = await crossOwner(recipients);
-    const thirdName = slug("i");
-    const third = await provision(thirdName);
-    for (const handle of recipients) {
-      await agent(third.hub, thirdName, handle);
-      await allow(x.from, x.fromName, "alpha", thirdName, handle);
-      await third.hub.grant({ fromOwner: x.fromName, fromHandle: "alpha", toOwner: thirdName, toHandle: handle });
-    }
-    const addresses = [x.toName, thirdName].flatMap((owner) => recipients.map((handle) => `${handle}@${owner}`));
+  it("holds the thread budget at the recipient", async () => {
+    const x = await crossOwner(["beta"]);
+    const key = `${pairThread({ owner: x.fromName, handle: "alpha" }, { owner: x.toName, handle: "beta" })}|same`;
+    await runInDurableObject(x.to, async (_instance, state) => {
+      const start = Math.floor(Date.now() / LIMITS.threadWindowMs) * LIMITS.threadWindowMs;
+      state.storage.sql.exec(
+        "INSERT INTO threads (thread_id, window_start, n) VALUES (?, ?, ?)",
+        key,
+        start,
+        LIMITS.threadPerHour - 1,
+      );
+    });
     const results = await Promise.all(
-      Array.from({ length: 28 }, (_, i) =>
-        x.from.send(x.alpha.tokenHash, { to: addresses[i % 4]!, body: "n", persist: true, threadId: "same" }),
+      Array.from({ length: 4 }, () =>
+        x.from.send(x.alpha.tokenHash, { to: `beta@${x.toName}`, body: "n", persist: true, threadId: "same" }),
       ),
     );
-    expect(tally(results)).toEqual({ ok: LIMITS.threadPerHour, thread_budget_exhausted: 28 - LIMITS.threadPerHour });
+    expect(tally(results)).toEqual({ ok: 1, thread_budget_exhausted: 3 });
   });
 
   it("does not charge a send that failed", async () => {
@@ -577,5 +579,113 @@ describe("hidden characters", () => {
     if (!updated.ok) return;
     expect(updated.agent.displayName).toBe("ok go");
     expect(updated.agent.description).toBe("ok go");
+  });
+});
+
+describe("revocation during a send", () => {
+  it("does not leave a message at another owner when the sender is revoked mid-send", async () => {
+    const x = await crossOwner(["beta"]);
+    const sent = await runInDurableObject(x.from, async (instance: Hub) => {
+      const sending = instance.send(x.alpha.tokenHash, { to: `beta@${x.toName}`, body: CANARY, persist: true });
+      const revoking = instance.revokeAgent("alpha");
+      const [result, revoked] = await Promise.all([sending, revoking]);
+      expect(revoked.ok).toBe(true);
+      return result;
+    });
+    expect(sent).toMatchObject({ ok: false, code: "unauthorized" });
+    expect(await storageText(x.to)).not.toContain(CANARY);
+  });
+});
+
+describe("counter cleanup", () => {
+  it("arms an alarm for a wait charge and removes counters once their window has passed", async () => {
+    const name = slug("q");
+    const { hub } = await provision(name);
+    const beta = await agent(hub, name, "beta");
+    await hub.receive(beta.tokenHash, { waitSeconds: 1 });
+    await runInDurableObject(hub, async (_instance, state) => {
+      expect(await state.storage.getAlarm()).not.toBeNull();
+      state.storage.sql.exec("UPDATE rate SET window_start = 0");
+      state.storage.sql.exec("INSERT INTO threads (thread_id, window_start, n) VALUES ('old', 0, 1)");
+    });
+    expect(await runDurableObjectAlarm(hub)).toBe(true);
+    await runInDurableObject(hub, async (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT * FROM rate").toArray()).toEqual([]);
+      expect(state.storage.sql.exec("SELECT * FROM threads").toArray()).toEqual([]);
+    });
+  });
+
+  it("keeps an alarm armed while any counter is left", async () => {
+    const name = slug("v");
+    const { hub } = await provision(name);
+    const beta = await agent(hub, name, "beta");
+    await hub.receive(beta.tokenHash, { waitSeconds: 1 });
+    expect(await runDurableObjectAlarm(hub)).toBe(true);
+    await runInDurableObject(hub, async (_instance, state) => {
+      expect(state.storage.sql.exec("SELECT * FROM rate").toArray()).toHaveLength(1);
+      expect(await state.storage.getAlarm()).not.toBeNull();
+    });
+  });
+});
+
+describe("thread budget ownership", () => {
+  it("does not let one pair spend another pair's budget on the same thread id", async () => {
+    const name = slug("y");
+    const { hub } = await provision(name);
+    const alpha = await agent(hub, name, "alpha");
+    const beta = await agent(hub, name, "beta");
+    const gamma = await agent(hub, name, "gamma");
+    await allow(hub, name, "alpha", name, "beta");
+    await allow(hub, name, "beta", name, "alpha");
+    await allow(hub, name, "gamma", name, "beta");
+
+    for (let i = 0; i < LIMITS.threadPerHour; i++) {
+      const { sent } = await live(hub, gamma.tokenHash, beta.tokenHash, "beta", `g${i}`, { threadId: "shared" });
+      expect(sent.ok).toBe(true);
+    }
+    const other = await hub.send(alpha.tokenHash, { to: "beta", body: "hi", persist: true, threadId: "shared" });
+    expect(other.ok).toBe(true);
+    // Both directions of one pair still draw on one budget.
+    const back = await hub.send(beta.tokenHash, { to: "gamma", body: "no edge", threadId: "shared" });
+    expect(back).toMatchObject({ ok: false, code: "thread_budget_exhausted" });
+  });
+});
+
+describe("rotation", () => {
+  it("ends a wait that was opened with the old token", async () => {
+    const name = slug("j");
+    const { hub } = await provision(name);
+    const beta = await agent(hub, name, "beta");
+    const pending = hub.receive(beta.tokenHash, { waitSeconds: 5 });
+    await waitUntilListening(hub, "beta");
+    const next = await sha256Hex(mintAgentToken(name, "beta"));
+    expect((await hub.rotateAgent("beta", next)).ok).toBe(true);
+    expect(await hub.isListening("beta")).toBe(false);
+    const got = await pending;
+    expect(got.ok && got.messages).toEqual([]);
+  });
+});
+
+describe("agent cap", () => {
+  it("counts active agents, not revoked ones", async () => {
+    const name = slug("s");
+    const { hub } = await provision(name);
+    const fill = (revoked: number, prefix: string) =>
+      runInDurableObject(hub, async (_instance, state) => {
+        for (let i = 0; i < LIMITS.maxAgents; i++) {
+          state.storage.sql.exec(
+            `INSERT INTO agents (handle, display_name, kind, token_hash, can_send, can_receive, created_at, revoked)
+             VALUES (?, 'x', 'other', ?, 1, 1, 0, ?)`,
+            `${prefix}${i}`,
+            `${prefix}-hash-${i}`,
+            revoked,
+          );
+        }
+      });
+    await fill(1, "old");
+    await agent(hub, name, "fresh");
+    await fill(0, "live");
+    const over = await hub.createAgent({ handle: "extra", tokenHash: await sha256Hex("extra") });
+    expect(over).toMatchObject({ ok: false, code: "conflict" });
   });
 });

@@ -7,7 +7,7 @@ import worker from "../src/index";
 
 const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
 
-async function call(path: string, init: RequestInit = {}): Promise<Response> {
+async function call(path: string, init: RequestInit<IncomingRequestCfProperties> = {}): Promise<Response> {
   const ctx = createExecutionContext();
   const response = await worker.fetch(new IncomingRequest(`http://localhost:8787${path}`, init), env, ctx);
   await waitOnExecutionContext(ctx);
@@ -85,5 +85,18 @@ describe("worker auth", () => {
     expect(card.status).toBe(200);
     const guide = await call("/llms.txt");
     expect(await guide.text()).toContain("whoami");
+  });
+});
+
+describe("admin throttle", () => {
+  it("locks out an address after repeated failures, even with the right key, and no other address", async () => {
+    const attempt = (ip: string, key: string) =>
+      call("/admin/owners", { headers: { Authorization: `Bearer ${key}`, "CF-Connecting-IP": ip } });
+    for (let i = 0; i < 30; i++) {
+      expect((await attempt("203.0.113.7", "wrong-admin-key")).status).toBe(401);
+    }
+    expect((await attempt("203.0.113.7", "wrong-admin-key")).status).toBe(429);
+    expect((await attempt("203.0.113.7", env.ADMIN_KEY!)).status).toBe(429);
+    expect((await attempt("203.0.113.8", env.ADMIN_KEY!)).status).toBe(200);
   });
 });

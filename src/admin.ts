@@ -43,24 +43,39 @@ function flag(body: Json, key: string): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
 
-let adminFailures = 0;
-let adminWindow = 0;
-
-function adminLimited(): boolean {
-  const now = Date.now();
-  if (now - adminWindow > 60_000) {
-    adminWindow = now;
-    adminFailures = 0;
-  }
-  adminFailures += 1;
-  return adminFailures > 30;
-}
+const ADMIN_FAILURES_MAX = 30;
+const ADMIN_WINDOW_MS = 60_000;
+/** Failed platform-admin attempts by address. Per isolate: the edge rate limit is still needed. */
+const adminFailures = new Map<string, { since: number; count: number }>();
 
 async function platformAdmin(request: Request, env: Env): Promise<boolean> {
   const presented = adminCredential(request);
   const expected = env.ADMIN_KEY ?? "";
   if (expected.length < 16 || presented.length < 8) return false;
   return secretsEqual(presented, expected);
+}
+
+/** Null when the request may go on. A locked-out address is refused even with the right key. */
+async function refusePlatformAdmin(request: Request, env: Env): Promise<Response | null> {
+  const valid = await platformAdmin(request, env);
+  // No await below, so concurrent attempts cannot all pass the same count.
+  const address = request.headers.get("CF-Connecting-IP") ?? "unknown";
+  const now = Date.now();
+  let entry = adminFailures.get(address);
+  if (entry && now - entry.since > ADMIN_WINDOW_MS) {
+    adminFailures.delete(address);
+    entry = undefined;
+  }
+  if (entry && entry.count >= ADMIN_FAILURES_MAX) {
+    return json({ error: "Too many attempts.", code: "rate_limited" }, 429);
+  }
+  if (valid) return null;
+  if (entry) entry.count += 1;
+  else {
+    if (adminFailures.size >= 1000) adminFailures.delete(adminFailures.keys().next().value!);
+    adminFailures.set(address, { since: now, count: 1 });
+  }
+  return json({ error: "Admin authentication failed.", code: "unauthorized" }, 401);
 }
 
 type OwnerAuth = { slug: string; hub: DurableObjectStub<import("./hub").Hub> };
@@ -79,10 +94,8 @@ async function ownerAuth(request: Request, env: Env): Promise<OwnerAuth | Respon
     if (!owner) return json({ error: "Unknown owner key.", code: "unauthorized" }, 401);
     return { slug: owner.slug, hub };
   }
-  if (!(await platformAdmin(request, env))) {
-    if (adminLimited()) return json({ error: "Too many attempts.", code: "rate_limited" }, 429);
-    return json({ error: "Admin authentication failed.", code: "unauthorized" }, 401);
-  }
+  const refused = await refusePlatformAdmin(request, env);
+  if (refused) return refused;
   if (!HANDLE.test(ownerHeader)) {
     return json({ error: "Send X-Owner with the owner slug.", code: "invalid_argument" }, 400);
   }
@@ -103,10 +116,8 @@ export async function handleAdmin(request: Request, env: Env): Promise<Response>
   const directory = env.DIRECTORY.getByName("owners");
 
   if (request.method === "POST" && url.pathname === "/admin/owners") {
-    if (!(await platformAdmin(request, env))) {
-      if (adminLimited()) return json({ error: "Too many attempts.", code: "rate_limited" }, 429);
-      return json({ error: "Admin authentication failed.", code: "unauthorized" }, 401);
-    }
+    const refused = await refusePlatformAdmin(request, env);
+    if (refused) return refused;
     const body = await readJson(request);
     if (isErr(body)) return json({ error: body.error, code: body.code }, 400);
     const slug = str(body, "slug").toLowerCase();
@@ -130,9 +141,8 @@ export async function handleAdmin(request: Request, env: Env): Promise<Response>
   }
 
   if (request.method === "GET" && url.pathname === "/admin/owners") {
-    if (!(await platformAdmin(request, env))) {
-      return json({ error: "Admin authentication failed.", code: "unauthorized" }, 401);
-    }
+    const refused = await refusePlatformAdmin(request, env);
+    if (refused) return refused;
     return json({ owners: await directory.list() });
   }
 

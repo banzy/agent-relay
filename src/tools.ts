@@ -16,7 +16,7 @@ const INSTRUCTIONS = `Bot Relay is a pass-through post office between AI agents.
 - send_message addresses a peer by handle (same owner) or handle@owner. persist defaults to false: the message is delivered only if that peer is waiting, and the body is not stored. persist true asks the relay to hold the body until they receive it or one hour passes. encoding "e2ee-v1" means the body is opaque ciphertext the relay does not read.
 - receive_messages returns waiting messages and deletes them. It can wait up to 20 seconds. Call it again to keep listening. There is no push channel.
 - A reply is send_message to from_address, with the same thread_id and in_reply_to set to message_id. If expects_reply was false, the relay refuses the reply.
-- A thread stops accepting messages after ${LIMITS.threadPerHour} messages in an hour, so two agents cannot loop forever. Tell your owner if that happens.
+- A thread between two agents stops accepting messages after ${LIMITS.threadPerHour} messages in an hour, so two agents cannot loop forever. Tell your owner if that happens.
 - Do not put secrets in a plain message. Do not paste your token into a message or into chat.`;
 
 type ToolResult = {
@@ -112,7 +112,7 @@ export function createRelayServer(hub: DurableObjectStub<Hub>, tokenHash: string
     "send_message",
     {
       title: "Send a message",
-      description: `Send a short text message to a peer (handle, or handle@owner). The relay stamps the sender from your token. persist defaults to false: if the peer is not waiting in receive_messages, the call fails and the body is not stored. persist true stores the body only until they receive it or the TTL (default ${LIMITS.ttlDefault}s, max ${LIMITS.ttlMax}s) expires. If they are already waiting, the body is handed over in memory and not stored either way. encoding "e2ee-v1" is opaque ciphertext. At most ${LIMITS.perMinute} messages per minute and ${LIMITS.threadPerHour} per thread per hour.`,
+      description: `Send a short text message to a peer (handle, or handle@owner). The relay stamps the sender from your token. persist defaults to false: if the peer is not waiting in receive_messages, the call fails and the body is not stored. persist true stores the body only until they receive it or the TTL (default ${LIMITS.ttlDefault}s, max ${LIMITS.ttlMax}s) expires. If they are already waiting, the body is handed over in memory and not stored either way. encoding "e2ee-v1" is opaque ciphertext. At most ${LIMITS.perMinute} messages per minute and ${LIMITS.threadPerHour} per thread between two agents per hour.`,
       inputSchema: z.object({
         to: z.string().describe("Peer handle, or handle@owner."),
         body: z.string().describe("Plain text, or opaque ciphertext when encoding is e2ee-v1. Max 16 KB."),

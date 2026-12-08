@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 
-import { formatAddress, normalizeThread, parseAddress, type Address } from "./address";
+import { formatAddress, normalizeThread, pairThread, parseAddress, type Address } from "./address";
 import { HANDLE } from "./bearer";
 import { mintMessageId } from "./crypto";
 import { LIMITS, NOT_FOUND, UNTRUSTED_NOTICE } from "./limits";
@@ -142,7 +142,7 @@ const REPLY_ID = /^msg_[A-Za-z0-9_-]{10,80}$/;
 export class Hub extends DurableObject<Env> {
   #waiters = new Map<string, Waiter>();
   #events: string[] = [];
-  /** Sends accepted but not finished yet, so concurrent sends cannot all pass the same count. */
+  /** Unfinished sends per agent, so concurrent sends cannot all pass the same rate count. */
   #inFlight = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -217,7 +217,7 @@ export class Hub extends DurableObject<Env> {
       if (!HANDLE.test(handle)) throw new RelayError("invalid_argument", "Invalid handle.");
       if (!HASH.test(input.tokenHash)) throw new RelayError("invalid_argument", "Invalid token hash.");
       if (this.#agent(handle)) throw new RelayError("conflict", "That handle is already registered.");
-      const count = this.#count("SELECT COUNT(*) AS n FROM agents");
+      const count = this.#count("SELECT COUNT(*) AS n FROM agents WHERE revoked = 0");
       if (count >= LIMITS.maxAgents) throw new RelayError("conflict", "This owner has too many agents.");
       const kind = input.kind ?? "other";
       if (!KINDS.has(kind)) throw new RelayError("invalid_argument", "Unknown agent kind.");
@@ -296,6 +296,7 @@ export class Hub extends DurableObject<Env> {
       const row = this.#agent(handle);
       if (!row || row.revoked === 1) throw new RelayError("not_found", "Unknown agent.");
       this.ctx.storage.sql.exec("UPDATE agents SET token_hash = ? WHERE handle = ?", tokenHash, handle);
+      this.#dropWaiter(handle);
       this.#note({ event: "agent_rotated", owner: this.#slug(), count: 1 });
       return { ok: true };
     } catch (error) {
@@ -521,7 +522,8 @@ export class Hub extends DurableObject<Env> {
       const persist = input.persist === true;
       const now = Date.now();
       this.#assertRate(me.handle, now);
-      this.#assertThread(threadId, now);
+      const budget = budgetKey(threadId, from, to);
+      this.#assertThread(budget, now);
       this.#assertReply(inReplyTo);
       const localEdge = this.#edge(from.owner, from.handle, to.owner, to.handle);
       if (!localEdge) throw new RelayError("not_found", NOT_FOUND);
@@ -542,17 +544,22 @@ export class Hub extends DurableObject<Env> {
         createdAt: now,
         expiresAt: now + ttl * 1000,
       };
-      const release = this.#reserve([`rate:${me.handle}`, `thread:${threadId}`]);
+      const release = this.#reserve(me.handle);
       let delivered;
       try {
         delivered =
           to.owner === owner ? await this.#deliver(delivery) : await this.#deliverRemote(to.owner, delivery);
         this.#incrementRate(me.handle, now);
-        this.#incrementThread(threadId, now);
+        this.#incrementThread(budget, now);
       } finally {
         release();
       }
       await this.#outbox(delivery, to.owner);
+      // revokeAgent cannot see a send that had not reached the outbox, so that send cleans up itself.
+      if (to.owner !== owner && delivered.state === "queued" && this.#agent(me.handle)?.revoked === 1) {
+        await this.env.HUB.getByName(to.owner).dropQueuedFrom(owner, me.handle);
+        throw new RelayError("unauthorized", "Unknown token.");
+      }
       this.#note({
         event: "send",
         state: delivered.state,
@@ -580,6 +587,8 @@ export class Hub extends DurableObject<Env> {
       }
       const max = normalizeMax(input.max);
       const waitSeconds = normalizeWait(input.waitSeconds);
+      // Armed before the queue is read: a wait writes a counter that has to be purged later.
+      if (waitSeconds > 0) await this.#arm(Math.floor(Date.now() / LIMITS.dayMs) * LIMITS.dayMs + LIMITS.dayMs);
       const queued = this.#takeQueued(me.handle, max);
       if (queued.length > 0 || waitSeconds === 0) {
         return { ok: true, messages: queued, notice: UNTRUSTED_NOTICE };
@@ -629,9 +638,14 @@ export class Hub extends DurableObject<Env> {
   /** Called by the sender's hub. Checks the inbound edge, then hands off or stores. */
   async acceptDelivery(input: Delivery): Promise<SendResult> {
     try {
-      this.#assertThread(input.threadId, Date.now());
+      const budget = budgetKey(
+        input.threadId,
+        { owner: input.fromOwner, handle: input.fromHandle },
+        { owner: this.#slug(), handle: input.toHandle },
+      );
+      this.#assertThread(budget, Date.now());
       const delivered = await this.#deliver(input);
-      this.#incrementThread(input.threadId, Date.now());
+      this.#incrementThread(budget, Date.now());
       return { ok: true, ...delivered };
     } catch (error) {
       return fail(error);
@@ -887,8 +901,8 @@ export class Hub extends DurableObject<Env> {
     }
     this.ctx.storage.sql.exec("DELETE FROM tombstones WHERE purge_at <= ?", now);
     this.ctx.storage.sql.exec("DELETE FROM outbox WHERE purge_at <= ?", now);
-    this.ctx.storage.sql.exec("DELETE FROM rate WHERE window_start < ?", now - LIMITS.dayMs);
-    this.ctx.storage.sql.exec("DELETE FROM threads WHERE window_start < ?", now - LIMITS.threadWindowMs);
+    this.ctx.storage.sql.exec("DELETE FROM rate WHERE window_start <= ?", now - LIMITS.dayMs);
+    this.ctx.storage.sql.exec("DELETE FROM threads WHERE window_start <= ?", now - LIMITS.threadWindowMs);
     this.#note({ event: "purge", count: expired.length, owner: this.#meta("slug") ?? "" });
     await this.#armNext(now);
   }
@@ -909,28 +923,34 @@ export class Hub extends DurableObject<Env> {
     const out = this.ctx.storage.sql
       .exec<{ t: number | null }>("SELECT MIN(purge_at) AS t FROM outbox WHERE purge_at > ?", now)
       .toArray()[0];
-    for (const value of [message?.t, tomb?.t, out?.t]) {
+    // The purge above removed ended windows, so these are in the future.
+    // A minute counter goes with the day counter that was written beside it.
+    const rate = this.ctx.storage.sql
+      .exec<{ t: number | null }>("SELECT MIN(window_start) + ? AS t FROM rate", LIMITS.dayMs)
+      .toArray()[0];
+    const thread = this.ctx.storage.sql
+      .exec<{ t: number | null }>("SELECT MIN(window_start) + ? AS t FROM threads", LIMITS.threadWindowMs)
+      .toArray()[0];
+    for (const value of [message?.t, tomb?.t, out?.t, rate?.t, thread?.t]) {
       if (typeof value === "number") times.push(value);
     }
     if (times.length > 0) await this.ctx.storage.setAlarm(Math.min(...times));
     else await this.ctx.storage.deleteAlarm();
   }
 
-  #reserve(keys: string[]): () => void {
-    for (const key of keys) this.#inFlight.set(key, (this.#inFlight.get(key) ?? 0) + 1);
+  #reserve(handle: string): () => void {
+    this.#inFlight.set(handle, (this.#inFlight.get(handle) ?? 0) + 1);
     return () => {
-      for (const key of keys) {
-        const left = (this.#inFlight.get(key) ?? 1) - 1;
-        if (left > 0) this.#inFlight.set(key, left);
-        else this.#inFlight.delete(key);
-      }
+      const left = (this.#inFlight.get(handle) ?? 1) - 1;
+      if (left > 0) this.#inFlight.set(handle, left);
+      else this.#inFlight.delete(handle);
     };
   }
 
   #assertRate(handle: string, now: number): void {
     const minute = this.#windowCount("rate", handle, "minute", now, LIMITS.minuteMs);
     const day = this.#windowCount("rate", handle, "day", now, LIMITS.dayMs);
-    const pending = this.#inFlight.get(`rate:${handle}`) ?? 0;
+    const pending = this.#inFlight.get(handle) ?? 0;
     if (minute + pending >= LIMITS.perMinute || day + pending >= LIMITS.perDay) {
       throw new RelayError("rate_limited", "Rate limit exceeded. Wait before sending again.");
     }
@@ -943,7 +963,7 @@ export class Hub extends DurableObject<Env> {
 
   #assertThread(threadId: string, now: number): void {
     const count = this.#windowCount("threads", threadId, "hour", now, LIMITS.threadWindowMs);
-    if (count + (this.#inFlight.get(`thread:${threadId}`) ?? 0) >= LIMITS.threadPerHour) {
+    if (count >= LIMITS.threadPerHour) {
       throw new RelayError(
         "thread_budget_exhausted",
         "This thread has used its message budget for the hour. Ask the owner before continuing.",
@@ -1292,6 +1312,11 @@ export class Hub extends DurableObject<Env> {
     ];
     for (const statement of statements) this.ctx.storage.sql.exec(statement);
   }
+}
+
+/** Counted per pair, so no one else can spend a pair's budget by using the same thread id. */
+function budgetKey(threadId: string, from: Address, to: Address): string {
+  return `${pairThread(from, to)}|${threadId}`;
 }
 
 function scopeOf(row: AgentRow): string {

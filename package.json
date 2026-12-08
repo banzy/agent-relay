@@ -10,7 +10,7 @@
     "demo": "node scripts/demo.mjs",
     "admin": "node scripts/admin.mjs",
     "cf-typegen": "wrangler types",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc --noEmit && tsc --noEmit -p test/tsconfig.json"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "^1.4.0",

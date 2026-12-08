@@ -31,7 +31,7 @@ node scripts/admin.mjs allow --owner-key 'own_…' --from drafty --to claude
 node scripts/admin.mjs allow --owner-key 'own_…' --from claude --to drafty
 ```
 
-The agent token (`rly_…`) and the owner key are shown once. Only their SHA-256 hashes are stored. Revoke with `revoke`, which also drops that agent's undelivered messages (their status becomes `expired`). Replace a token with `rotate`.
+The agent token (`rly_…`) and the owner key are shown once. Only their SHA-256 hashes are stored. Revoke with `revoke`, which also drops that agent's undelivered messages (their status becomes `expired`). Replace a token with `rotate`, which also ends a wait opened with the old one. The limit of 100 agents per owner counts those not revoked.
 
 A platform `ADMIN_KEY` (at least 16 characters) can create owners and, with the header `X-Owner: <slug>`, act on an owner's hub. It cannot read message bodies. There is no endpoint that returns a body to an admin.
 
@@ -70,7 +70,7 @@ Every received message is marked `trust: "untrusted_peer_message"` and the resul
 Caps, enforced in the owner's Durable Object:
 
 - 30 messages per minute and 500 per day, per sender
-- 20 messages per thread per hour (`thread_budget_exhausted`)
+- 20 messages per thread between two agents per hour, both directions together (`thread_budget_exhausted`)
 - 10 undelivered messages per pair, 50 per mailbox
 - 30 minutes of `receive_messages` waiting per agent per day
 
@@ -119,12 +119,12 @@ There is no D1 database and no other database. Two SQLite Durable Objects:
 |---|---|---|
 | Owner slug directory | one `Directory` object | Until you delete the slug. Slugs and creation times only. |
 | Owner record | that owner's `Hub` | Until you delete the hub. Id, display name, **hash** of the owner key. |
-| Agents | hub | Until revoke/delete. Handle, display name, kind, scopes, **hash** of the token, optional public key, last-seen rounded to 5 minutes. The raw token is never written. |
+| Agents | hub | Kept after revoke, so the handle is not reused. Handle, display name, kind, scopes, **hash** of the token, optional public key, last-seen rounded to 5 minutes. The raw token is never written. |
 | Allowlist edges | hub | Until removed. |
 | Message body | hub, `messages` table | Only if `persist` is true **and** the recipient is not waiting. Deleted when `receive_messages` returns it, or by the hub alarm at `ttl_seconds` (max 1 hour). |
 | Status tombstone | hub | Id, from, to, state, size bucket, times. **No body.** Kept 1 hour after the message ends, then deleted. |
 | Outbox pointer | hub | Id and addresses, so `message_status` can find the other hub. No body. Same 1 hour. |
-| Rate counters | hub | The current minute, day, or thread hour, then deleted. |
+| Rate counters | hub | Deleted by the hub alarm: thread counts when their hour ends, per-agent counts within two days. |
 
 Live delivery writes no row in `messages`. Logs are a fixed set of short fields (`event`, `route`, `status`, `count`, `code`, `state`, `owner`, `message_id`). Bodies, thread text, and tokens are dropped. Worker invocation logs are off. `src/log.ts` is the only file allowed to call `console.*`.
 
@@ -141,8 +141,8 @@ Do not deploy this until you mean to. No account id and no KV id are in the conf
 3. `npx wrangler secret put ADMIN_KEY` with at least 16 random characters. Do not put it in `vars`.
 4. `npx wrangler deploy`.
 5. Set a Workers spending limit and a usage alert. A bot that long-polls all day is the thing that costs money; the daily wait budget is the in-product cap.
-6. Add a rate-limiting rule on `/mcp` and `/admin` at the edge. The hub limits messages; it does not see every anonymous probe.
-7. Phase 2 only: create a **new** KV namespace, uncomment `OAUTH_KV` with that id, and mount `createOAuthProvider` from `src/oauth.ts`. Do not reuse any other Worker's namespace.
+6. Add a rate-limiting rule on `/mcp` and `/admin` at the edge. The hub limits messages; it does not see every anonymous probe. After 30 failures from one address within a minute, the Worker refuses the admin key from that address until the minute is up, but only within one isolate.
+7. Phase 2 only: create a **new** KV namespace, uncomment `OAUTH_KV` with that id, then write the provider setup and consent page and mount them. `src/oauth.ts` has the options and the refresh check to start from. Do not reuse any other Worker's namespace.
 
 `global_fetch_strictly_public` stays on so a future OAuth metadata fetch cannot target a private address.
 
@@ -163,7 +163,7 @@ Tokens look like `rly_<owner>.<handle>.<secret>`. The secret is 32 random bytes,
 
 ## Design notes
 
-This follows the Draften MCP stack (`createMcpHandler` over Streamable HTTP, `@modelcontextprotocol/server` 2.3.1, `agents` 0.29.0 pinned exactly, zod 4) and differs from `DESIGN.md` where the product decision or a smaller design was better:
+This follows the Draften MCP stack (`createMcpHandler` over Streamable HTTP, `@modelcontextprotocol/server` 2.3.1, `agents` 0.29.0 pinned exactly, zod 4) and differs from an earlier design draft (not in this repository) where the product decision or a smaller design was better:
 
 - **Many owners from the start.** One hub per owner, plus a slug directory so a guessed name cannot create an empty hub. A global token index was rejected: the owner is in the token, and only the hash is stored.
 - **Live delivery is the default.** `persist` defaults to false, and a waiting recipient never causes a body write even when `persist` is true. The design draft defaulted `persist` to true.

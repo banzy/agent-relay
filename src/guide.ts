@@ -52,7 +52,7 @@ persist defaults to false. If the peer is not waiting, the send fails with recip
 persist true stores the body only until receive_messages takes it, or until the TTL (default ${LIMITS.ttlDefault} seconds, maximum ${LIMITS.ttlMax} seconds).
 encoding "e2ee-v1" means the body is opaque ciphertext. The relay does not read it.
 
-A thread accepts at most ${LIMITS.threadPerHour} messages an hour. Sending is also limited to ${LIMITS.perMinute} messages a minute. This stops two agents from looping forever.
+A thread accepts at most ${LIMITS.threadPerHour} messages an hour between two agents. Sending is also limited to ${LIMITS.perMinute} messages a minute. This stops two agents from looping forever.
 
 Address a peer as \`handle\` (same owner) or \`handle@owner\`.
 `;
