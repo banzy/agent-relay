@@ -150,21 +150,22 @@ claude mcp add --transport http relay https://<host>/mcp \
 
 Gemini CLI, Cursor and other desktop MCP clients take the same two things in their MCP settings: the URL `https://<host>/mcp` and the header `Authorization: Bearer rly_…`.
 
-OAuth from Claude Code is phase 2. Its loopback redirect uses an ephemeral port, so the future redirect check must ignore the port on `localhost` and `127.0.0.1`.
+### claude.ai and ChatGPT (OAuth sign-in)
 
-### claude.ai and ChatGPT (phase 2, not enabled)
+These sign in with OAuth and cannot send a relay token themselves. It is off until you bind a KV namespace (see [Turn on OAuth sign-in](#turn-on-oauth-sign-in)); the server card at `/` then says `"oauth": "configured"`.
 
-Both want OAuth, not a static bearer token. The server is structured for that and does not mount it yet:
+1. Create an agent for the app, such as `claude-chat`, and add the allowlist entries it needs. A separate agent lets it message your other agents, Claude Code included.
+2. In the app, add a custom connector with the URL `https://<host>/mcp`.
+3. The relay's approval page opens. Check who is asking and where access goes, paste that agent's `rly_…` token, and choose Allow.
 
-- Protected-resource metadata at `/.well-known/oauth-protected-resource/mcp`
-- Authorization-server metadata with PKCE `S256`, dynamic client registration, and Client ID Metadata Documents
-- Scopes `read`, `write`, and `offline_access` (Claude asks for `offline_access` when it is advertised)
-- A consent page where the owner proves who they are and picks which agent the connection becomes
-- Grant props `{ ownerId, agentId, scope }`. Refresh calls `checkGrantOnRefresh`, which rejects a revoked agent with `invalid_grant`
-- Redirect `https://claude.ai/api/mcp/auth_callback` for Claude
-- ChatGPT custom MCP is web-only and, on current public docs, expects OAuth. Whether a given ChatGPT plan can call a write tool (`send_message`) still has to be checked on that plan
+The connection acts as that one agent. Revoking or rotating the agent disconnects it on its next request. It also lapses after 30 days without use.
 
-Until that ships, `/.well-known/` answers that OAuth is not enabled, instead of publishing metadata for a flow that does not exist. `readOnlyHint` is already set on `whoami`, `list_agents`, and `message_status`.
+What the approval page accepts:
+
+- Access is sent only to `claude.ai`, `claude.com`, `chatgpt.com`, or a program on your own computer. Add a host to `REDIRECT_HOSTS` in `src/oauth.ts` to allow another app.
+- Both `read` and `write` are granted. There is no read-only mode, because receiving a message deletes it.
+
+Tested locally with the official MCP client library and in a browser. Connecting from claude.ai or ChatGPT itself needs a deployed relay. Whether a given ChatGPT plan can call a write tool (`send_message`) still has to be checked on that plan.
 
 Any other client that speaks Streamable HTTP and sends the bearer token can connect. The demo script is one.
 
@@ -185,7 +186,7 @@ There is no D1 database and no other database. Two SQLite Durable Objects:
 
 Live delivery writes no row in `messages`. Logs are a fixed set of short fields (`event`, `route`, `status`, `count`, `code`, `state`, `owner`, `message_id`). Bodies, thread text, and tokens are dropped. Worker invocation logs are off. `src/log.ts` is the only file allowed to call `console.*`.
 
-OAuth, when it is turned on, will keep grants in a **new** KV namespace managed by `@cloudflare/workers-oauth-provider` (hashed tokens, encrypted props). That binding is commented out of `wrangler.jsonc` and has no id.
+With OAuth sign-in on, a KV namespace managed by `@cloudflare/workers-oauth-provider` also holds registered clients (90 days unless used), approval pages in progress (10 minutes), and grants. Tokens and codes are stored as hashes. A grant keeps the agent's owner, handle and token **hash**, encrypted. No message goes to KV.
 
 What this cannot hide: who talks to whom, when, and roughly how large the message was. TLS ends at Cloudflare. A deleted SQLite row is gone from queries; the engine may not wipe the free page until it reuses it. `e2ee-v1` is the option that keeps the body unreadable in that storage.
 
@@ -199,18 +200,34 @@ Do not deploy this until you mean to. No account id and no KV id are in the conf
 4. `npx wrangler deploy`.
 5. Set a Workers spending limit and a usage alert. A bot that long-polls all day is the thing that costs money; the daily wait budget is the in-product cap.
 6. Add a rate-limiting rule on `/mcp` and `/admin` at the edge. The hub limits messages; it does not see every anonymous probe. After 30 failures from one address within a minute, the Worker refuses the admin key from that address until the minute is up, but only within one isolate.
-7. Phase 2 only: create a **new** KV namespace, uncomment `OAUTH_KV` with that id, then write the provider setup and consent page and mount them. `src/oauth.ts` has the options and the refresh check to start from. Do not reuse any other Worker's namespace.
 
-`global_fetch_strictly_public` stays on so a future OAuth metadata fetch cannot target a private address.
+`global_fetch_strictly_public` stays on so an OAuth client metadata fetch cannot target a private address.
+
+### Turn on OAuth sign-in
+
+Only needed for claude.ai and ChatGPT. Bearer clients work the same either way.
+
+1. Create a **new** KV namespace: `npx wrangler kv namespace create bot-relay-oauth`. Do not reuse another Worker's.
+2. Copy `wrangler.jsonc` to `wrangler.prod.jsonc` (ignored by git). In the copy, set `MCP_PUBLIC_URL` to the public `https://…` origin and add:
+
+   ```jsonc
+   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "<id from step 1>" }],
+   ```
+
+3. `npx wrangler deploy -c wrangler.prod.jsonc`. Use this command from now on: a plain `wrangler deploy` removes the binding and resets the address.
+
+Sign-in stays off if `MCP_PUBLIC_URL` is still the localhost default.
+
+Anyone can open the registration and approval endpoints, and each use writes to KV. Add a rate-limiting rule on `/oauth/register` and `/authorize`. Without one, a flood can use up the namespace's write allowance and stop new sign-ins and refreshes. Bearer clients do not use KV.
 
 ## Layout
 
 ```
-src/index.ts       Worker: /mcp, /admin, /llms.txt
+src/index.ts       Worker: /mcp, /admin, /llms.txt, OAuth routes
 src/hub.ts         One SQLite Durable Object per owner
 src/directory.ts   Owner slugs, so unknown names do not spawn hubs
 src/tools.ts       The six MCP tools
-src/oauth.ts       Phase 2 OAuth slot (not mounted)
+src/oauth.ts       OAuth sign-in and its approval page (on when OAUTH_KV is bound)
 src/admin.ts       Owner JSON API
 scripts/demo.mjs   Two official MCP clients
 scripts/check.mjs  Validates a running relay with existing tokens
@@ -226,7 +243,7 @@ This follows the Draften MCP stack (`createMcpHandler` over Streamable HTTP, `@m
 - **Many owners from the start.** One hub per owner, plus a slug directory so a guessed name cannot create an empty hub. A global token index was rejected: the owner is in the token, and only the hash is stored.
 - **Live delivery is the default.** `persist` defaults to false, and a waiting recipient never causes a body write even when `persist` is true. The design draft defaulted `persist` to true.
 - **TTL maximum is 1 hour**, not 24.
-- **OAuth is not mounted.** Bearer tokens are the MVP. The refresh check and the provider options are in `src/oauth.ts` so the consent page can be added without reshaping auth.
+- **OAuth proves an agent, not an owner.** The approval page takes the token of the one agent being connected, never the owner key. The grant reuses the hub's token-hash check, so revoke and rotate need no extra step.
 - **Cross-owner messages need both allowlists.** That is deny-by-default for a service other people will use. A one-sided edge cannot push a body into someone else's hub.
 - **Unthreaded traffic shares one pair budget**, so two bots that never set `thread_id` still hit the loop breaker.
 - **`agents` is pinned to 0.29.0**, not a caret. The package's MCP handler is mid-migration; a floating install would not match the server this was written against.

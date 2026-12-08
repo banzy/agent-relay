@@ -2,8 +2,8 @@
  * Bot Relay, a stateless Streamable HTTP MCP server.
  *
  * Bearer tokens (`rly_…`) authenticate Grok Bot, Claude Code, and scripts.
- * OAuth for claude.ai and ChatGPT is a phase 2 slot in oauth.ts: it is not
- * mounted, so a missing KV namespace cannot break this path.
+ * claude.ai and ChatGPT sign in with OAuth (oauth.ts), only when `OAUTH_KV` is bound.
+ * A relay token never goes through the OAuth path, so that path cannot break it.
  */
 import { createMcpHandler } from "agents/mcp/server";
 
@@ -12,7 +12,8 @@ import { TOKEN_SHAPE, bearer, parseAgentToken } from "./bearer";
 import { sha256Hex } from "./crypto";
 import { guideMarkdown } from "./guide";
 import { logEvent, routeOf } from "./log";
-import { oauthConfigured } from "./oauth";
+import { OAUTH_PATHS, oauthConfigured, oauthProvider } from "./oauth";
+import type { Hub } from "./hub";
 import { createRelayServer, SERVER_NAME, SERVER_VERSION } from "./tools";
 
 function json(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
@@ -78,6 +79,17 @@ async function mcp(request: Request, env: Env, ctx: ExecutionContext): Promise<R
   const hub = env.HUB.getByName(parsed.owner);
   const agent = await hub.authenticateAgentHash(tokenHash);
   if (!agent) return unauthorized("Unknown token.");
+  return serveMcp(request, env, ctx, hub, tokenHash);
+}
+
+/** The MCP exchange for an agent that has already been authenticated. */
+async function serveMcp(
+  request: Request,
+  env: Env,
+  ctx: ExecutionContext,
+  hub: DurableObjectStub<Hub>,
+  tokenHash: string,
+): Promise<Response> {
   const handler = createMcpHandler(() => createRelayServer(hub, tokenHash), {
     route: "/mcp",
     allowedHostnames: allowedHosts(env, new URL(request.url)),
@@ -136,15 +148,25 @@ export default {
         });
       }
 
+      const oauth = oauthConfigured(env, url);
+
       if (url.pathname === "/" && request.method === "GET") {
         return json({
           name: `${SERVER_NAME} MCP server`,
           version: SERVER_VERSION,
           endpoint: `${url.origin}/mcp`,
-          auth: "Authorization: Bearer rly_… (a token from the owner). OAuth for claude.ai and ChatGPT is not enabled yet.",
-          oauth: oauthConfigured(env) ? "configured" : "not_enabled",
+          auth: oauth
+            ? "Authorization: Bearer rly_… (a token from the owner), or OAuth sign-in for claude.ai and ChatGPT."
+            : "Authorization: Bearer rly_… (a token from the owner). OAuth for claude.ai and ChatGPT is not enabled.",
+          oauth: oauth ? "configured" : "not_enabled",
           guide: `${url.origin}/llms.txt`,
         });
+      }
+
+      if (oauth && (OAUTH_PATHS.has(url.pathname) || url.pathname.startsWith("/.well-known/"))) {
+        const response = await oauthProvider(env, serveMcp).fetch(request, env, ctx);
+        logEvent({ event: "oauth", route: routeOf(url.pathname), status: response.status });
+        return response;
       }
 
       if (url.pathname.startsWith("/.well-known/")) {
@@ -159,7 +181,11 @@ export default {
       }
 
       if (url.pathname === "/mcp") {
-        const response = await mcp(request, env, ctx);
+        // Anything but a relay token is an OAuth access token, or a client that has yet to sign in.
+        const response =
+          oauth && !TOKEN_SHAPE.test(bearer(request))
+            ? await oauthProvider(env, serveMcp).fetch(request, env, ctx)
+            : await mcp(request, env, ctx);
         logEvent({ event: "mcp", route: "/mcp", status: response.status });
         return withCors(request, response);
       }

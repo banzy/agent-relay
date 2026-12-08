@@ -197,12 +197,6 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  async agentActive(handle: string): Promise<boolean> {
-    if (!HANDLE.test(handle)) return false;
-    const row = this.#agent(handle);
-    return Boolean(row && row.revoked === 0);
-  }
-
   async createAgent(input: {
     handle: string;
     displayName?: string;

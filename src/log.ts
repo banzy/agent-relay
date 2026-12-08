@@ -40,6 +40,9 @@ export function clearLogBuffer(): void {
 
 const ROUTES: [RegExp, string][] = [
   [/^\/mcp$/, "/mcp"],
+  [/^\/authorize$/, "/authorize"],
+  [/^\/oauth\/token$/, "/oauth/token"],
+  [/^\/oauth\/register$/, "/oauth/register"],
   [/^\/llms\.txt$/, "/llms.txt"],
   [/^\/docs$/, "/docs"],
   [/^\/admin\/owners$/, "/admin/owners"],

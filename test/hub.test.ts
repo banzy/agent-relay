@@ -86,7 +86,6 @@ describe("token hash auth", () => {
     expect(await hub.authenticateAgentHash(await sha256Hex(`${token}x`))).toBeNull();
     expect((await hub.revokeAgent("alpha")).ok).toBe(true);
     expect(await hub.authenticateAgentHash(tokenHash)).toBeNull();
-    expect(await hub.agentActive("alpha")).toBe(false);
   });
 });
 
@@ -355,12 +354,12 @@ describe("profile", () => {
   });
 });
 
-describe("oauth slot", () => {
+describe("oauth refresh", () => {
   it("rejects a refresh for a revoked agent", async () => {
     const name = slug("o");
     const { hub } = await provision(name);
-    await agent(hub, name, "alpha");
-    const props = { ownerId: name, agentId: "alpha", scope: "read write" };
+    const alpha = await agent(hub, name, "alpha");
+    const props = { owner: name, handle: "alpha", tokenHash: alpha.tokenHash };
     await expect(checkGrantOnRefresh(env, "refresh_token", props)).resolves.toBeUndefined();
     await hub.revokeAgent("alpha");
     await expect(checkGrantOnRefresh(env, "refresh_token", props)).rejects.toMatchObject({

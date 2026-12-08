@@ -6,6 +6,8 @@ export default defineConfig({
     cloudflareTest({
       wrangler: { configPath: "./wrangler.jsonc" },
       miniflare: {
+        // Only oauth.test.ts passes this on as OAUTH_KV; everything else runs with OAuth off.
+        kvNamespaces: ["TEST_OAUTH_KV"],
         bindings: {
           ADMIN_KEY: "test-admin-key-ok",
           MCP_PUBLIC_URL: "http://localhost:8787",

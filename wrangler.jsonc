@@ -5,7 +5,7 @@
   "compatibility_date": "2026-12-07",
   "compatibility_flags": [
     "nodejs_compat",
-    // Phase 2 OAuth fetches Client ID Metadata Documents (ChatGPT and others).
+    // OAuth sign-in fetches Client ID Metadata Documents (ChatGPT and others).
     // Those fetches must never be able to reach a private address.
     "global_fetch_strictly_public"
   ],
@@ -38,8 +38,9 @@
   ]
   // Do not put a real account_id or KV id in this file.
   // "account_id": "REPLACE_WITH_ACCOUNT_ID",
-  // Phase 2 OAuth grants live in KV (the provider requires it). Create a NEW
-  // namespace; do not reuse any other Worker's id.
+  // OAuth sign-in (claude.ai, ChatGPT) turns on when OAUTH_KV is bound. Its grants live in KV.
+  // Create a NEW namespace, do not reuse any other Worker's id, and put the binding in your own
+  // wrangler.prod.jsonc (ignored by git), not here. See README, "Turn on OAuth sign-in".
   // "kv_namespaces": [
   //   { "binding": "OAUTH_KV", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }
   // ]

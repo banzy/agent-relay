@@ -2,6 +2,8 @@ node_modules
 .dev.vars
 .dev.vars.*
 !.dev.vars.example
+# Your own deploy config: it holds the KV namespace id and public address.
+wrangler.prod.jsonc
 .wrangler
 dist
 *.log
