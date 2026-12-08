@@ -223,7 +223,7 @@ export async function handleAdmin(request: Request, env: Env): Promise<Response>
       url.pathname === "/admin/allow/remove"
         ? await target.revokeGrant(edge)
         : await target.grant({ ...edge, allowPlain: flag(body, "allow_plain") });
-    return json(result, result.ok ? 200 : 400);
+    return json(result, result.ok ? 200 : result.code === "internal" ? 500 : 400);
   }
 
   return json({ error: "Not found.", code: "not_found" }, 404);

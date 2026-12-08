@@ -47,15 +47,18 @@ function preflight(request: Request): Response {
       "Access-Control-Allow-Origin": origin,
       "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
       "Access-Control-Allow-Headers":
-        "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, X-Owner",
+        "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, Mcp-Method, Mcp-Name, Last-Event-ID, X-Owner",
       "Access-Control-Max-Age": "86400",
       Vary: "Origin",
     },
   });
 }
 
-function allowedHosts(env: Env): string[] {
+function allowedHosts(env: Env, url: URL): string[] {
   const hosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+  // Cloudflare routes a workers.dev name only to its own Worker, so a fresh deploy works before
+  // MCP_PUBLIC_URL is set. The SDK does the same when no list is given.
+  if (url.hostname.endsWith(".workers.dev")) hosts.add(url.hostname);
   try {
     hosts.add(new URL(env.MCP_PUBLIC_URL).hostname);
   } catch {
@@ -77,14 +80,42 @@ async function mcp(request: Request, env: Env, ctx: ExecutionContext): Promise<R
   if (!agent) return unauthorized("Unknown token.");
   const handler = createMcpHandler(() => createRelayServer(hub, tokenHash), {
     route: "/mcp",
-    allowedHostnames: allowedHosts(env),
+    allowedHostnames: allowedHosts(env, new URL(request.url)),
     allowedOriginHostnames: "*",
     corsOptions: false,
     onerror: () => {
       logEvent({ event: "mcp_error", route: "/mcp", code: "internal" });
     },
   });
-  return handler(request, env, ctx);
+  // The SDK answers only clients that accept an event stream. Simpler bots and HTTP tools ask for JSON,
+  // so they get the same messages as one JSON value. Nothing here streams.
+  const accept = request.headers.get("Accept") ?? "";
+  if (request.method !== "POST" || accept.includes("text/event-stream")) return handler(request, env, ctx);
+  const headers = new Headers(request.headers);
+  headers.set("Accept", "application/json, text/event-stream");
+  const response = await handler(new Request(request, { headers }), env, ctx);
+  return asJson(response);
+}
+
+/** Turns an SSE reply into the JSON-RPC message, or the array of them, that it carries. */
+async function asJson(response: Response): Promise<Response> {
+  if (!(response.headers.get("content-type") ?? "").includes("text/event-stream")) return response;
+  const messages: unknown[] = [];
+  for (const event of (await response.text()).split(/\r?\n\r?\n/)) {
+    const data = event
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).replace(/^ /, ""))
+      .join("\n");
+    if (data) messages.push(JSON.parse(data));
+  }
+  const headers = new Headers(response.headers);
+  headers.set("content-type", "application/json");
+  headers.delete("content-length");
+  return new Response(JSON.stringify(messages.length === 1 ? messages[0] : messages), {
+    status: response.status,
+    headers,
+  });
 }
 
 export { Hub } from "./hub";

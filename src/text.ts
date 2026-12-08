@@ -10,7 +10,10 @@ export function sanitizeText(value: string, max: number): string {
     .replace(/[<>`]/g, "")
     .replace(/\s+/g, " ")
     .trim()
-    .slice(0, max);
+    .slice(0, max)
+    // The cut can land inside a surrogate pair.
+    .replace(/[\ud800-\udbff]$/, "")
+    .trimEnd();
 }
 
 export function sanitizePublicKey(value: string | null | undefined): string | null {

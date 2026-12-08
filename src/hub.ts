@@ -252,6 +252,14 @@ export class Hub extends DurableObject<Env> {
       );
       this.#dropWaiter(handle);
       const owner = this.#slug();
+      // The handle is never registered again, so these entries could only take up room.
+      this.ctx.storage.sql.exec(
+        "DELETE FROM edges WHERE (from_owner = ? AND from_handle = ?) OR (to_owner = ? AND to_handle = ?)",
+        owner,
+        handle,
+        owner,
+        handle,
+      );
       this.#note({ event: "agent_revoked", owner, count: 1 });
       await this.dropQueuedFrom(owner, handle);
       // The outbox outlives the longest message TTL, so it names every hub that may still hold one.
@@ -276,18 +284,22 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  /** Called on revocation, on this hub and by the sender's hub. Their status becomes expired. */
-  async dropQueuedFrom(fromOwner: string, fromHandle: string): Promise<void> {
+  /**
+   * Drops undelivered messages from one sender, to every recipient here or to one.
+   * Called when an agent is revoked or an allowlist entry is removed, on this hub or by another. Their status becomes expired.
+   */
+  async dropQueuedFrom(fromOwner: string, fromHandle: string, toHandle?: string): Promise<void> {
     const now = Date.now();
+    const match = toHandle === undefined ? "" : " AND to_handle = ?";
+    const params = toHandle === undefined ? [fromOwner, fromHandle] : [fromOwner, fromHandle, toHandle];
     this.ctx.storage.sql.exec(
       `UPDATE tombstones SET state = 'expired', ended_at = ?, purge_at = ?
-       WHERE id IN (SELECT id FROM messages WHERE from_owner = ? AND from_handle = ?)`,
+       WHERE id IN (SELECT id FROM messages WHERE from_owner = ? AND from_handle = ?${match})`,
       now,
       now + LIMITS.tombstoneTtlMs,
-      fromOwner,
-      fromHandle,
+      ...params,
     );
-    this.ctx.storage.sql.exec("DELETE FROM messages WHERE from_owner = ? AND from_handle = ?", fromOwner, fromHandle);
+    this.ctx.storage.sql.exec(`DELETE FROM messages WHERE from_owner = ? AND from_handle = ?${match}`, ...params);
   }
 
   async rotateAgent(handle: string, tokenHash: string): Promise<{ ok: true } | Err> {
@@ -317,14 +329,14 @@ export class Hub extends DurableObject<Env> {
       if (edge.fromOwner === edge.toOwner && edge.fromHandle === edge.toHandle) {
         throw new RelayError("invalid_argument", "An agent cannot be allowed to message itself.");
       }
-      if (edge.fromOwner === owner && !this.#agent(edge.fromHandle)) {
+      if (edge.fromOwner === owner && !this.#isLive(edge.fromHandle)) {
         throw new RelayError("not_found", "Unknown sender on this account.");
       }
-      if (edge.toOwner === owner && !this.#agent(edge.toHandle)) {
+      if (edge.toOwner === owner && !this.#isLive(edge.toHandle)) {
         throw new RelayError("not_found", "Unknown recipient on this account.");
       }
-      const count = this.#count("SELECT COUNT(*) AS n FROM edges");
-      if (count >= LIMITS.maxEdges) throw new RelayError("conflict", "Too many allowlist entries.");
+      const exists = this.#edge(edge.fromOwner, edge.fromHandle, edge.toOwner, edge.toHandle);
+      if (!exists && this.#count("SELECT COUNT(*) AS n FROM edges") >= LIMITS.maxEdges) throw new RelayError("conflict", "Too many allowlist entries.");
       this.ctx.storage.sql.exec(
         `INSERT INTO edges (from_owner, from_handle, to_owner, to_handle, allow_plain)
          VALUES (?, ?, ?, ?, ?)
@@ -360,6 +372,19 @@ export class Hub extends DurableObject<Env> {
         edge.toOwner,
         edge.toHandle,
       );
+      // What the entry let through and is still waiting goes with it, wherever the recipient is.
+      if (edge.toOwner === owner) {
+        await this.dropQueuedFrom(edge.fromOwner, edge.fromHandle, edge.toHandle);
+      } else {
+        try {
+          await this.env.HUB.getByName(edge.toOwner).dropQueuedFrom(edge.fromOwner, edge.fromHandle, edge.toHandle);
+        } catch {
+          throw new RelayError(
+            "internal",
+            "The entry is removed, but some undelivered messages remain. Remove it again to retry.",
+          );
+        }
+      }
       return { ok: true };
     } catch (error) {
       return fail(error);
@@ -555,10 +580,14 @@ export class Hub extends DurableObject<Env> {
         release();
       }
       await this.#outbox(delivery, to.owner);
-      // revokeAgent cannot see a send that had not reached the outbox, so that send cleans up itself.
-      if (to.owner !== owner && delivered.state === "queued" && this.#agent(me.handle)?.revoked === 1) {
-        await this.env.HUB.getByName(to.owner).dropQueuedFrom(owner, me.handle);
-        throw new RelayError("unauthorized", "Unknown token.");
+      // A revocation or entry removal that ran while this send was away cannot have seen its message,
+      // so the send cleans up after itself.
+      if (to.owner !== owner && delivered.state === "queued") {
+        const revoked = this.#agent(me.handle)?.revoked === 1;
+        if (revoked || !this.#edge(from.owner, from.handle, to.owner, to.handle)) {
+          await this.env.HUB.getByName(to.owner).dropQueuedFrom(owner, me.handle, revoked ? undefined : to.handle);
+          throw revoked ? new RelayError("unauthorized", "Unknown token.") : new RelayError("not_found", NOT_FOUND);
+        }
       }
       this.#note({
         event: "send",
@@ -593,8 +622,9 @@ export class Hub extends DurableObject<Env> {
       if (queued.length > 0 || waitSeconds === 0) {
         return { ok: true, messages: queued, notice: UNTRUSTED_NOTICE };
       }
-      this.#chargeWait(me.handle, waitSeconds);
+      const window = this.#chargeWait(me.handle, waitSeconds);
       this.#dropWaiter(me.handle);
+      const startedAt = Date.now();
       return await new Promise<ReceiveResult>((resolve) => {
         const timer = setTimeout(() => {
           this.#waiters.delete(me.handle);
@@ -605,6 +635,7 @@ export class Hub extends DurableObject<Env> {
           resolve: (result) => {
             clearTimeout(timer);
             this.#waiters.delete(me.handle);
+            this.#refundWait(me.handle, window, waitSeconds, Date.now() - startedAt);
             resolve(result);
           },
         });
@@ -1026,7 +1057,8 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
-  #chargeWait(handle: string, seconds: number): void {
+  /** Charges the whole wait up front and returns the day it was charged to. */
+  #chargeWait(handle: string, seconds: number): number {
     const now = Date.now();
     const used = this.#windowCount("rate", handle, "wait", now, LIMITS.dayMs);
     if (used + seconds > LIMITS.waitBudgetPerDay) {
@@ -1051,6 +1083,19 @@ export class Hub extends DurableObject<Env> {
         start,
       );
     }
+    return start;
+  }
+
+  /** Gives back the seconds a wait did not use. Every wait costs at least one. */
+  #refundWait(handle: string, window: number, charged: number, elapsedMs: number): void {
+    const unused = charged - Math.min(charged, Math.max(1, Math.ceil(elapsedMs / 1000)));
+    if (unused === 0) return;
+    this.ctx.storage.sql.exec(
+      "UPDATE rate SET n = n - ? WHERE agent = ? AND window_start = ? AND kind = 'wait'",
+      unused,
+      handle,
+      window,
+    );
   }
 
   #assertReply(inReplyTo: string | null): void {
@@ -1137,6 +1182,10 @@ export class Hub extends DurableObject<Env> {
     }
   }
 
+  #isLive(handle: string): boolean {
+    return this.#agent(handle)?.revoked === 0;
+  }
+
   #agent(handle: string): AgentRow | undefined {
     return this.ctx.storage.sql
       .exec<AgentRow>("SELECT * FROM agents WHERE handle = ?", handle)
@@ -1200,8 +1249,6 @@ export class Hub extends DurableObject<Env> {
   #dropWaiter(handle: string): void {
     const existing = this.#waiters.get(handle);
     if (!existing) return;
-    clearTimeout(existing.timer);
-    this.#waiters.delete(handle);
     existing.resolve({ ok: true, messages: [], notice: UNTRUSTED_NOTICE });
   }
 

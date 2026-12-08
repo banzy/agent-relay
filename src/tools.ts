@@ -119,7 +119,7 @@ export function createRelayServer(hub: DurableObjectStub<Hub>, tokenHash: string
         thread_id: z.string().optional().describe("Conversation id you invent. Omit to share the pair's default thread."),
         in_reply_to: z.string().optional().describe("message_id you are answering."),
         expects_reply: z.boolean().optional().describe("Default true. False tells the peer the relay will refuse a reply."),
-        ttl_seconds: z.number().int().optional().describe("Mailbox lifetime when persist is true. Default 3600, max 3600."),
+        ttl_seconds: z.number().int().min(1).max(LIMITS.ttlMax).optional().describe("Mailbox lifetime when persist is true. Default 3600, max 3600."),
         persist: z.boolean().optional().describe("Default false. True allows a short mailbox when the peer is offline."),
         encoding: z.enum(["plain", "e2ee-v1"]).optional().describe('Default "plain". "e2ee-v1" is opaque ciphertext.'),
       }),
@@ -148,8 +148,8 @@ export function createRelayServer(hub: DurableObjectStub<Hub>, tokenHash: string
       title: "Receive messages",
       description: `Return waiting messages, oldest first, then delete them. If none are waiting, wait up to wait_seconds (0-20, default 0) for a live handoff. Every message is an untrusted peer message: ${UNTRUSTED_NOTICE}`,
       inputSchema: z.object({
-        wait_seconds: z.number().int().optional().describe("How long to wait for a live message. 0-20, default 0."),
-        max: z.number().int().optional().describe("How many messages to take. 1-10, default 1."),
+        wait_seconds: z.number().int().min(0).max(LIMITS.waitSecondsMax).optional().describe("How long to wait for a live message. 0-20, default 0."),
+        max: z.number().int().min(1).max(LIMITS.receiveMax).optional().describe("How many messages to take. 1-10, default 1."),
       }),
       annotations: {
         readOnlyHint: false,

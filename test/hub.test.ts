@@ -689,3 +689,135 @@ describe("agent cap", () => {
     expect(over).toMatchObject({ ok: false, code: "conflict" });
   });
 });
+
+describe("wait budget", () => {
+  it("charges the time waited, not the time asked for, when a wait ends early", async () => {
+    const name = slug("wb");
+    const { hub } = await provision(name);
+    const alpha = await agent(hub, name, "alpha");
+    const beta = await agent(hub, name, "beta");
+    await allow(hub, name, "alpha", name, "beta");
+    const charged = () =>
+      runInDurableObject(hub, async (_instance, state) =>
+        Number(state.storage.sql.exec("SELECT n FROM rate WHERE agent = 'beta' AND kind = 'wait'").one().n),
+      );
+
+    const pending = hub.receive(beta.tokenHash, { waitSeconds: 20 });
+    await waitUntilListening(hub, "beta");
+    expect(await charged()).toBe(20);
+    expect((await hub.send(alpha.tokenHash, { to: "beta", body: "now" })).ok).toBe(true);
+    await pending;
+    expect(await charged()).toBeLessThanOrEqual(2);
+
+    const before = await charged();
+    await hub.receive(beta.tokenHash, { waitSeconds: 1 });
+    expect(await charged()).toBe(before + 1);
+  });
+});
+
+describe("allowlist upkeep", () => {
+  it("updates an existing entry at the cap but adds no new one", async () => {
+    const name = slug("al");
+    const { hub } = await provision(name);
+    await agent(hub, name, "alpha");
+    await agent(hub, name, "beta");
+    await agent(hub, name, "gamma");
+    await allow(hub, name, "alpha", name, "beta");
+    await runInDurableObject(hub, async (_instance, state) => {
+      for (let i = 1; i < LIMITS.maxEdges; i++) {
+        state.storage.sql.exec(
+          "INSERT INTO edges (from_owner, from_handle, to_owner, to_handle) VALUES (?, 'alpha', 'elsewhere', ?)",
+          name,
+          `p${i}`,
+        );
+      }
+    });
+    const edge = { fromOwner: name, fromHandle: "alpha", toOwner: name };
+    expect((await hub.grant({ ...edge, toHandle: "beta", allowPlain: false })).ok).toBe(true);
+    expect(await hub.grant({ ...edge, toHandle: "gamma" })).toMatchObject({ ok: false, code: "conflict" });
+  });
+
+  it("removes a revoked agent's entries and refuses new ones", async () => {
+    const name = slug("rm");
+    const { hub } = await provision(name);
+    await agent(hub, name, "alpha");
+    await agent(hub, name, "beta");
+    await agent(hub, name, "gamma");
+    await allow(hub, name, "alpha", name, "beta");
+    await allow(hub, name, "beta", name, "alpha");
+    await allow(hub, name, "beta", name, "gamma");
+    expect((await hub.revokeAgent("alpha")).ok).toBe(true);
+    const listed = await hub.listGrants();
+    expect(listed.ok && listed.grants.map((grant) => [grant.from, grant.to])).toEqual([
+      [`beta@${name}`, `gamma@${name}`],
+    ]);
+    const again = await hub.grant({ fromOwner: name, fromHandle: "beta", toOwner: name, toHandle: "alpha" });
+    expect(again).toMatchObject({ ok: false, code: "not_found" });
+  });
+});
+
+describe("name truncation", () => {
+  it("does not cut a character in half", async () => {
+    const name = slug("tr");
+    const { hub } = await provision(name);
+    const alpha = await agent(hub, name, "alpha");
+    const kept = "a".repeat(LIMITS.displayNameMax - 1);
+    const updated = await hub.setProfile(alpha.tokenHash, { displayName: `${kept}\u{1F600}` });
+    expect(updated.ok && updated.agent.displayName).toBe(kept);
+  });
+});
+
+describe("removing an allowlist entry", () => {
+  it("deletes what was waiting under it and nothing else", async () => {
+    const name = slug("de");
+    const { hub } = await provision(name);
+    const alpha = await agent(hub, name, "alpha");
+    const beta = await agent(hub, name, "beta");
+    const gamma = await agent(hub, name, "gamma");
+    await allow(hub, name, "alpha", name, "beta");
+    await allow(hub, name, "alpha", name, "gamma");
+    await allow(hub, name, "gamma", name, "beta");
+
+    const removed = await hub.send(alpha.tokenHash, { to: "beta", body: CANARY, persist: true });
+    expect((await hub.send(alpha.tokenHash, { to: "gamma", body: "other recipient", persist: true })).ok).toBe(true);
+    expect((await hub.send(gamma.tokenHash, { to: "beta", body: "other sender", persist: true })).ok).toBe(true);
+
+    const edge = { fromOwner: name, fromHandle: "alpha", toOwner: name, toHandle: "beta" };
+    expect((await hub.revokeGrant(edge)).ok).toBe(true);
+    expect(await storageText(hub)).not.toContain(CANARY);
+
+    const atBeta = await hub.receive(beta.tokenHash, { max: 5 });
+    expect(atBeta.ok && atBeta.messages.map((message) => message.body)).toEqual(["other sender"]);
+    const atGamma = await hub.receive(gamma.tokenHash, { max: 5 });
+    expect(atGamma.ok && atGamma.messages.map((message) => message.body)).toEqual(["other recipient"]);
+    expect(removed.ok).toBe(true);
+    if (!removed.ok) return;
+    expect(await hub.messageStatus(alpha.tokenHash, removed.message_id)).toMatchObject({ state: "expired" });
+  });
+
+  for (const side of ["sender", "recipient"] as const) {
+    it(`deletes the waiting message when the ${side}'s owner removes a cross-owner entry`, async () => {
+      const x = await crossOwner(["beta"]);
+      const sent = await x.from.send(x.alpha.tokenHash, { to: `beta@${x.toName}`, body: CANARY, persist: true });
+      expect(sent.ok).toBe(true);
+      const hub = side === "sender" ? x.from : x.to;
+      const edge = { fromOwner: x.fromName, fromHandle: "alpha", toOwner: x.toName, toHandle: "beta" };
+      expect((await hub.revokeGrant(edge)).ok).toBe(true);
+      expect(await storageText(x.to)).not.toContain(CANARY);
+    });
+  }
+
+  it("does not leave a message behind when the entry is removed mid-send", async () => {
+    const x = await crossOwner(["beta"]);
+    const edge = { fromOwner: x.fromName, fromHandle: "alpha", toOwner: x.toName, toHandle: "beta" };
+    const sent = await runInDurableObject(x.from, async (instance: Hub) => {
+      const sending = instance.send(x.alpha.tokenHash, { to: `beta@${x.toName}`, body: CANARY, persist: true });
+      const removing = instance.revokeGrant(edge);
+      const [result, removed] = await Promise.all([sending, removing]);
+      expect(removed.ok).toBe(true);
+      return result;
+    });
+    expect(sent).toMatchObject({ ok: false, code: "not_found", error: NOT_FOUND });
+    expect(await storageText(x.to)).not.toContain(CANARY);
+  });
+});

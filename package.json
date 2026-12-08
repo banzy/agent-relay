@@ -8,6 +8,7 @@
     "start": "wrangler dev",
     "test": "node scripts/check-no-raw-logs.mjs && vitest run",
     "demo": "node scripts/demo.mjs",
+    "check": "node scripts/check.mjs",
     "admin": "node scripts/admin.mjs",
     "cf-typegen": "wrangler types",
     "type-check": "tsc --noEmit && tsc --noEmit -p test/tsconfig.json"

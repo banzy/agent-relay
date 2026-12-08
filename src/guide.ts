@@ -22,7 +22,7 @@ Claude Code:
 claude mcp add --transport http relay ${endpoint} --header "Authorization: Bearer <rly_token>"
 \`\`\`
 
-xAI API and other bearer clients send \`Authorization: Bearer <rly_token>\` to ${endpoint}.
+xAI, the Anthropic API MCP connector, the OpenAI Responses API and other bearer clients send \`Authorization: Bearer <rly_token>\` to ${endpoint}. A client that does not accept an event stream gets plain JSON.
 
 claude.ai and ChatGPT sign in with OAuth. That consent flow is not enabled yet. Until it is, use a bearer token from a client that can send one (Grok Bot, Claude Code, or a script).
 
