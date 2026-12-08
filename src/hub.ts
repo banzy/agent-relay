@@ -142,6 +142,8 @@ const REPLY_ID = /^msg_[A-Za-z0-9_-]{10,80}$/;
 export class Hub extends DurableObject<Env> {
   #waiters = new Map<string, Waiter>();
   #events: string[] = [];
+  /** Sends accepted but not finished yet, so concurrent sends cannot all pass the same count. */
+  #inFlight = new Map<string, number>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -249,11 +251,43 @@ export class Hub extends DurableObject<Env> {
         handle,
       );
       this.#dropWaiter(handle);
-      this.#note({ event: "agent_revoked", owner: this.#slug(), count: 1 });
+      const owner = this.#slug();
+      this.#note({ event: "agent_revoked", owner, count: 1 });
+      await this.dropQueuedFrom(owner, handle);
+      // The outbox outlives the longest message TTL, so it names every hub that may still hold one.
+      const remote = this.ctx.storage.sql
+        .exec<{ to_owner: string }>(
+          "SELECT DISTINCT to_owner FROM outbox WHERE from_handle = ? AND to_owner != ?",
+          handle,
+          owner,
+        )
+        .toArray();
+      try {
+        for (const row of remote) await this.env.HUB.getByName(row.to_owner).dropQueuedFrom(owner, handle);
+      } catch {
+        throw new RelayError(
+          "internal",
+          "The agent is revoked, but some undelivered messages remain. Revoke again to retry.",
+        );
+      }
       return { ok: true };
     } catch (error) {
       return fail(error);
     }
+  }
+
+  /** Called on revocation, on this hub and by the sender's hub. Their status becomes expired. */
+  async dropQueuedFrom(fromOwner: string, fromHandle: string): Promise<void> {
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `UPDATE tombstones SET state = 'expired', ended_at = ?, purge_at = ?
+       WHERE id IN (SELECT id FROM messages WHERE from_owner = ? AND from_handle = ?)`,
+      now,
+      now + LIMITS.tombstoneTtlMs,
+      fromOwner,
+      fromHandle,
+    );
+    this.ctx.storage.sql.exec("DELETE FROM messages WHERE from_owner = ? AND from_handle = ?", fromOwner, fromHandle);
   }
 
   async rotateAgent(handle: string, tokenHash: string): Promise<{ ok: true } | Err> {
@@ -508,11 +542,17 @@ export class Hub extends DurableObject<Env> {
         createdAt: now,
         expiresAt: now + ttl * 1000,
       };
-      const delivered =
-        to.owner === owner ? await this.#deliver(delivery) : await this.#deliverRemote(to.owner, delivery);
-      this.#outbox(delivery, to.owner);
-      this.#incrementRate(me.handle, now);
-      this.#incrementThread(threadId, now);
+      const release = this.#reserve([`rate:${me.handle}`, `thread:${threadId}`]);
+      let delivered;
+      try {
+        delivered =
+          to.owner === owner ? await this.#deliver(delivery) : await this.#deliverRemote(to.owner, delivery);
+        this.#incrementRate(me.handle, now);
+        this.#incrementThread(threadId, now);
+      } finally {
+        release();
+      }
+      await this.#outbox(delivery, to.owner);
       this.#note({
         event: "send",
         state: delivered.state,
@@ -707,8 +747,9 @@ export class Hub extends DurableObject<Env> {
         expires_at: number;
       }>(
         `SELECT id, from_owner, from_handle, to_handle, thread_id, in_reply_to, expects_reply, encoding, body, created_at, expires_at
-         FROM messages WHERE to_handle = ? ORDER BY created_at ASC, id ASC LIMIT ?`,
+         FROM messages WHERE to_handle = ? AND expires_at > ? ORDER BY created_at ASC, id ASC LIMIT ?`,
         handle,
+        Date.now(),
         max,
       )
       .toArray();
@@ -778,7 +819,7 @@ export class Hub extends DurableObject<Env> {
     );
   }
 
-  #outbox(input: Delivery, toOwner: string): void {
+  async #outbox(input: Delivery, toOwner: string): Promise<void> {
     const purgeAt = Date.now() + LIMITS.tombstoneTtlMs;
     this.ctx.storage.sql.exec(
       `INSERT INTO outbox (id, to_owner, to_handle, from_handle, created_at, purge_at)
@@ -791,6 +832,7 @@ export class Hub extends DurableObject<Env> {
       input.createdAt,
       purgeAt,
     );
+    await this.#arm(purgeAt);
   }
 
   async #purge(now: number): Promise<void> {
@@ -809,7 +851,7 @@ export class Hub extends DurableObject<Env> {
         expires_at: number;
       }>(
         `SELECT id, from_owner, from_handle, to_handle, thread_id, in_reply_to, expects_reply, encoding,
-                length(body) AS bytes, created_at, expires_at
+                length(CAST(body AS BLOB)) AS bytes, created_at, expires_at
          FROM messages WHERE expires_at <= ?`,
         now,
       )
@@ -833,7 +875,7 @@ export class Hub extends DurableObject<Env> {
         "expired",
         now,
       );
-      // length(body) fed the size bucket. The placeholder body above must not replace that bucket.
+      // The stored body's byte length fed the size bucket. The placeholder body above must not replace that bucket.
       this.ctx.storage.sql.exec(
         "UPDATE tombstones SET bytes_bucket = ? WHERE id = ?",
         bytesBucket(Number(row.bytes)),
@@ -874,10 +916,22 @@ export class Hub extends DurableObject<Env> {
     else await this.ctx.storage.deleteAlarm();
   }
 
+  #reserve(keys: string[]): () => void {
+    for (const key of keys) this.#inFlight.set(key, (this.#inFlight.get(key) ?? 0) + 1);
+    return () => {
+      for (const key of keys) {
+        const left = (this.#inFlight.get(key) ?? 1) - 1;
+        if (left > 0) this.#inFlight.set(key, left);
+        else this.#inFlight.delete(key);
+      }
+    };
+  }
+
   #assertRate(handle: string, now: number): void {
     const minute = this.#windowCount("rate", handle, "minute", now, LIMITS.minuteMs);
     const day = this.#windowCount("rate", handle, "day", now, LIMITS.dayMs);
-    if (minute >= LIMITS.perMinute || day >= LIMITS.perDay) {
+    const pending = this.#inFlight.get(`rate:${handle}`) ?? 0;
+    if (minute + pending >= LIMITS.perMinute || day + pending >= LIMITS.perDay) {
       throw new RelayError("rate_limited", "Rate limit exceeded. Wait before sending again.");
     }
   }
@@ -889,7 +943,7 @@ export class Hub extends DurableObject<Env> {
 
   #assertThread(threadId: string, now: number): void {
     const count = this.#windowCount("threads", threadId, "hour", now, LIMITS.threadWindowMs);
-    if (count >= LIMITS.threadPerHour) {
+    if (count + (this.#inFlight.get(`thread:${threadId}`) ?? 0) >= LIMITS.threadPerHour) {
       throw new RelayError(
         "thread_budget_exhausted",
         "This thread has used its message budget for the hour. Ask the owner before continuing.",

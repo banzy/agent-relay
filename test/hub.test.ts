@@ -368,3 +368,214 @@ describe("oauth slot", () => {
     await expect(checkGrantOnRefresh(env, "authorization_code", props)).resolves.toBeUndefined();
   });
 });
+
+/** Two owners with both allowlist edges from alpha to each recipient. */
+async function crossOwner(recipients: string[]) {
+  const fromName = slug("f");
+  const toName = slug("g");
+  const from = await provision(fromName);
+  const to = await provision(toName);
+  const alpha = await agent(from.hub, fromName, "alpha");
+  const hashes: Record<string, string> = {};
+  for (const handle of recipients) {
+    hashes[handle] = (await agent(to.hub, toName, handle)).tokenHash;
+    await allow(from.hub, fromName, "alpha", toName, handle);
+    const inbound = await to.hub.grant({ fromOwner: fromName, fromHandle: "alpha", toOwner: toName, toHandle: handle });
+    expect(inbound.ok).toBe(true);
+  }
+  return { fromName, toName, from: from.hub, to: to.hub, alpha, hashes };
+}
+
+function tally(results: SendResult[]): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const result of results) {
+    const key = result.ok ? "ok" : result.code;
+    out[key] = (out[key] ?? 0) + 1;
+  }
+  return out;
+}
+
+describe("default thread", () => {
+  it("accepts a reply that reuses the thread_id the relay assigned, even past 80 characters", async () => {
+    const name = slug("h").padEnd(31, "x");
+    const first = "a".repeat(31);
+    const second = "b".repeat(31);
+    const { hub } = await provision(name);
+    const a = await agent(hub, name, first);
+    const b = await agent(hub, name, second);
+    const c = await agent(hub, name, "gamma");
+    await allow(hub, name, first, name, second);
+    await allow(hub, name, second, name, first);
+    await allow(hub, name, "gamma", name, first);
+
+    expect((await hub.send(a.tokenHash, { to: second, body: "hi", persist: true })).ok).toBe(true);
+    const got = await hub.receive(b.tokenHash, {});
+    expect(got.ok).toBe(true);
+    if (!got.ok) return;
+    const message = got.messages[0]!;
+    expect(message.thread_id.length).toBeGreaterThan(80);
+
+    const reply = await hub.send(b.tokenHash, {
+      to: message.from_address,
+      body: "yo",
+      persist: true,
+      threadId: message.thread_id,
+      inReplyTo: message.message_id,
+    });
+    expect(reply).toMatchObject({ ok: true, state: "queued" });
+
+    const borrowed = await hub.send(c.tokenHash, {
+      to: first,
+      body: "not my thread",
+      persist: true,
+      threadId: message.thread_id,
+    });
+    expect(borrowed).toMatchObject({ ok: false, code: "invalid_argument" });
+  });
+});
+
+describe("cleanup", () => {
+  it("arms an alarm on a hub that only sends to other owners, so the outbox row is removed", async () => {
+    const x = await crossOwner(["beta"]);
+    const sent = await x.from.send(x.alpha.tokenHash, { to: `beta@${x.toName}`, body: "hi", persist: true });
+    expect(sent.ok).toBe(true);
+    await runInDurableObject(x.from, async (_instance, state) => {
+      expect(await state.storage.getAlarm()).not.toBeNull();
+      state.storage.sql.exec("UPDATE outbox SET purge_at = 1");
+    });
+    expect(await runDurableObjectAlarm(x.from)).toBe(true);
+    const rows = await runInDurableObject(x.from, async (_instance, state) =>
+      state.storage.sql.exec("SELECT * FROM outbox").toArray(),
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it("does not deliver an expired message that the alarm has not removed yet", async () => {
+    const name = slug("e");
+    const { hub } = await provision(name);
+    const alpha = await agent(hub, name, "alpha");
+    const beta = await agent(hub, name, "beta");
+    await allow(hub, name, "alpha", name, "beta");
+    const sent = await hub.send(alpha.tokenHash, { to: "beta", body: "stale", persist: true });
+    expect(sent.ok).toBe(true);
+    await runInDurableObject(hub, async (_instance, state) => {
+      state.storage.sql.exec("UPDATE messages SET expires_at = 1");
+    });
+    const got = await hub.receive(beta.tokenHash, { max: 5 });
+    expect(got.ok && got.messages).toEqual([]);
+  });
+
+  it("keeps the byte size bucket when a non-ASCII message expires", async () => {
+    const name = slug("k");
+    const { hub } = await provision(name);
+    const alpha = await agent(hub, name, "alpha");
+    await agent(hub, name, "beta");
+    await allow(hub, name, "alpha", name, "beta");
+    const sent = await hub.send(alpha.tokenHash, { to: "beta", body: "€".repeat(200), persist: true });
+    expect(sent.ok).toBe(true);
+    if (!sent.ok) return;
+    await runInDurableObject(hub, async (_instance, state) => {
+      state.storage.sql.exec("UPDATE messages SET expires_at = 1");
+    });
+    expect(await runDurableObjectAlarm(hub)).toBe(true);
+    expect(await hub.messageStatus(alpha.tokenHash, sent.message_id)).toMatchObject({
+      state: "expired",
+      bytes_bucket: 1024,
+    });
+  });
+});
+
+describe("limits under concurrent cross-owner sends", () => {
+  it("holds the per-minute cap", async () => {
+    const recipients = ["r1", "r2", "r3", "r4"];
+    const x = await crossOwner(recipients);
+    const results = await Promise.all(
+      Array.from({ length: 40 }, (_, i) =>
+        x.from.send(x.alpha.tokenHash, {
+          to: `${recipients[i % 4]}@${x.toName}`,
+          body: "n",
+          persist: true,
+          threadId: `c${i}`,
+        }),
+      ),
+    );
+    expect(tally(results)).toEqual({ ok: LIMITS.perMinute, rate_limited: 40 - LIMITS.perMinute });
+  });
+
+  it("holds the thread budget across recipient owners", async () => {
+    const recipients = ["r1", "r2"];
+    const x = await crossOwner(recipients);
+    const thirdName = slug("i");
+    const third = await provision(thirdName);
+    for (const handle of recipients) {
+      await agent(third.hub, thirdName, handle);
+      await allow(x.from, x.fromName, "alpha", thirdName, handle);
+      await third.hub.grant({ fromOwner: x.fromName, fromHandle: "alpha", toOwner: thirdName, toHandle: handle });
+    }
+    const addresses = [x.toName, thirdName].flatMap((owner) => recipients.map((handle) => `${handle}@${owner}`));
+    const results = await Promise.all(
+      Array.from({ length: 28 }, (_, i) =>
+        x.from.send(x.alpha.tokenHash, { to: addresses[i % 4]!, body: "n", persist: true, threadId: "same" }),
+      ),
+    );
+    expect(tally(results)).toEqual({ ok: LIMITS.threadPerHour, thread_budget_exhausted: 28 - LIMITS.threadPerHour });
+  });
+
+  it("does not charge a send that failed", async () => {
+    const x = await crossOwner(["beta"]);
+    for (let i = 0; i <= LIMITS.perMinute; i++) {
+      const missed = await x.from.send(x.alpha.tokenHash, { to: `beta@${x.toName}`, body: "n", threadId: "t" });
+      expect(missed).toMatchObject({ ok: false, code: "recipient_not_listening" });
+    }
+    const stored = await x.from.send(x.alpha.tokenHash, {
+      to: `beta@${x.toName}`,
+      body: "n",
+      persist: true,
+      threadId: "t",
+    });
+    expect(stored.ok).toBe(true);
+  });
+});
+
+describe("revocation", () => {
+  it("drops the revoked agent's undelivered messages here and at other owners", async () => {
+    const x = await crossOwner(["beta"]);
+    const local = await agent(x.from, x.fromName, "local");
+    const other = await agent(x.from, x.fromName, "other");
+    await allow(x.from, x.fromName, "alpha", x.fromName, "local");
+    await allow(x.from, x.fromName, "other", x.fromName, "local");
+
+    const near = await x.from.send(x.alpha.tokenHash, { to: "local", body: CANARY, persist: true });
+    const far = await x.from.send(x.alpha.tokenHash, { to: `beta@${x.toName}`, body: CANARY, persist: true });
+    const kept = await x.from.send(other.tokenHash, { to: "local", body: "keep me", persist: true });
+    expect([near.ok, far.ok, kept.ok]).toEqual([true, true, true]);
+
+    expect((await x.from.revokeAgent("alpha")).ok).toBe(true);
+    expect(await storageText(x.from)).not.toContain(CANARY);
+    expect(await storageText(x.to)).not.toContain(CANARY);
+
+    const atHome = await x.from.receive(local.tokenHash, { max: 5 });
+    expect(atHome.ok && atHome.messages.map((message) => message.body)).toEqual(["keep me"]);
+    const away = await x.to.receive(x.hashes.beta!, { max: 5 });
+    expect(away.ok && away.messages).toEqual([]);
+
+    if (!far.ok) return;
+    const status = await x.to.tombstoneFor(far.message_id, x.fromName, "alpha");
+    expect(status).toMatchObject({ ok: true, state: "expired" });
+  });
+});
+
+describe("hidden characters", () => {
+  it("strips invisible and direction-changing characters from names", async () => {
+    const name = slug("z");
+    const { hub } = await provision(name);
+    const alpha = await agent(hub, name, "alpha");
+    // Bidi override, zero-width space, a Unicode tag letter, a C1 control, a supplementary variation selector.
+    const hidden = "o‮k​\u{E0041}\u0085go\u{E0100}";
+    const updated = await hub.setProfile(alpha.tokenHash, { displayName: hidden, description: hidden });
+    expect(updated.ok).toBe(true);
+    if (!updated.ok) return;
+    expect(updated.agent.displayName).toBe("ok go");
+    expect(updated.agent.description).toBe("ok go");
+  });
+});

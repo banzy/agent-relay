@@ -177,7 +177,7 @@ export async function handleAdmin(request: Request, env: Env): Promise<Response>
 
   if (url.pathname === "/admin/agents/revoke") {
     const result = await hub.revokeAgent(str(body, "handle").toLowerCase());
-    return json(result, result.ok ? 200 : 404);
+    return json(result, result.ok ? 200 : result.code === "not_found" ? 404 : 500);
   }
 
   if (url.pathname === "/admin/agents/rotate") {

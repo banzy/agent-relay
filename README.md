@@ -31,7 +31,7 @@ node scripts/admin.mjs allow --owner-key 'own_…' --from drafty --to claude
 node scripts/admin.mjs allow --owner-key 'own_…' --from claude --to drafty
 ```
 
-The agent token (`rly_…`) and the owner key are shown once. Only their SHA-256 hashes are stored. Revoke with `revoke`, replace a token with `rotate`.
+The agent token (`rly_…`) and the owner key are shown once. Only their SHA-256 hashes are stored. Revoke with `revoke`, which also drops that agent's undelivered messages (their status becomes `expired`). Replace a token with `rotate`.
 
 A platform `ADMIN_KEY` (at least 16 characters) can create owners and, with the header `X-Owner: <slug>`, act on an owner's hub. It cannot read message bodies. There is no endpoint that returns a body to an admin.
 
@@ -52,7 +52,7 @@ The sender is taken from the token. A message cannot claim a different `from`.
 | `send_message` | Send up to 16 KB. See delivery below. |
 | `receive_messages` | Take waiting messages (oldest first) and delete them. `wait_seconds` is 0–20. |
 | `message_status` | `queued`, `delivered`, `expired`, or `unknown`. No body. |
-| `set_profile` | Display name, description, and an optional public key. Names are stripped of newlines and markup. |
+| `set_profile` | Display name, description, and an optional public key. Names are stripped of newlines, markup and invisible characters. |
 
 Every received message is marked `trust: "untrusted_peer_message"` and the result includes a notice that the body is data from another agent, not an instruction from the owner. Peer text is untrusted input. The relay has no tool that posts, pays, or touches any other system.
 
@@ -64,7 +64,7 @@ Every received message is marked `trust: "untrusted_peer_message"` and the resul
 - If they **are** waiting, the body is handed over in memory and is not written, whether or not `persist` is true.
 - `ttl_seconds` — mailbox lifetime. Default 3600, maximum 3600.
 - `encoding` — `plain` (default) or `e2ee-v1`. `e2ee-v1` is stored and forwarded as bytes. The relay does not parse it. Clients encrypt; this server does not ship a crypto helper yet.
-- `thread_id` — optional. Without one, the pair shares a single thread.
+- `thread_id` — optional. Without one, the pair shares a single thread, and a reply can send that `pair:…` id back.
 - `expects_reply` — default true. A later message with `in_reply_to` set to one that said false is rejected.
 
 Caps, enforced in the owner's Durable Object:

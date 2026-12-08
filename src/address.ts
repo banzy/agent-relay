@@ -37,7 +37,9 @@ export function pairThread(a: Address, b: Address): string {
 const THREAD = /^[A-Za-z0-9:_-]{1,80}$/;
 
 export function normalizeThread(threadId: string | undefined, from: Address, to: Address): string {
-  if (threadId === undefined || threadId === "") return pairThread(from, to);
+  const pair = pairThread(from, to);
+  // A reply sends the pair id back. It does not fit THREAD, and only this pair may use it.
+  if (threadId === undefined || threadId === "" || threadId === pair) return pair;
   if (!THREAD.test(threadId)) {
     throw new RelayError("invalid_argument", "thread_id must be 1-80 letters, digits, colon, underscore or hyphen.");
   }

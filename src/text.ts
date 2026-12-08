@@ -4,7 +4,9 @@ import { RelayError } from "./relay-error";
 /** Display names and descriptions are shown to other models, so they cannot carry markup or newlines. */
 export function sanitizeText(value: string, max: number): string {
   return value
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\p{Cc}/gu, " ")
+    // Invisible and direction-changing characters can hide instructions from the person, not the model.
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, "")
     .replace(/[<>`]/g, "")
     .replace(/\s+/g, " ")
     .trim()
