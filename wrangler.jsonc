@@ -1,0 +1,48 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "bot-relay-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-07",
+  "compatibility_flags": [
+    "nodejs_compat",
+    // Phase 2 OAuth fetches Client ID Metadata Documents (ChatGPT and others).
+    // Those fetches must never be able to reach a private address.
+    "global_fetch_strictly_public"
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "upload_source_maps": true,
+  "vars": {
+    // Public address of this Worker. Override in production after deploy.
+    // Local `wrangler dev` and the demo script override this.
+    "MCP_PUBLIC_URL": "http://localhost:8787"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "HUB", "class_name": "Hub" },
+      { "name": "DIRECTORY", "class_name": "Directory" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Hub", "Directory"] }
+  ]
+  // Do not put a real account_id or KV id in this file.
+  // "account_id": "REPLACE_WITH_ACCOUNT_ID",
+  // Phase 2 OAuth grants live in KV (the provider requires it). Create a NEW
+  // namespace; do not reuse any other Worker's id.
+  // "kv_namespaces": [
+  //   { "binding": "OAUTH_KV", "id": "REPLACE_WITH_KV_NAMESPACE_ID" }
+  // ]
+  // ADMIN_KEY is a secret: `npx wrangler secret put ADMIN_KEY` before any deploy.
+  // For local dev, put it in .dev.vars (see .dev.vars.example). Never commit it.
+}

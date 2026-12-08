@@ -1,0 +1,142 @@
+/**
+ * Bot Relay, a stateless Streamable HTTP MCP server.
+ *
+ * Bearer tokens (`rly_…`) authenticate Grok Bot, Claude Code, and scripts.
+ * OAuth for claude.ai and ChatGPT is a phase 2 slot in oauth.ts: it is not
+ * mounted, so a missing KV namespace cannot break this path.
+ */
+import { createMcpHandler } from "agents/mcp/server";
+
+import { handleAdmin } from "./admin";
+import { TOKEN_SHAPE, bearer, parseAgentToken } from "./bearer";
+import { sha256Hex } from "./crypto";
+import { guideMarkdown } from "./guide";
+import { logEvent, routeOf } from "./log";
+import { oauthConfigured } from "./oauth";
+import { createRelayServer, SERVER_NAME, SERVER_VERSION } from "./tools";
+
+function json(body: unknown, status = 200, extra: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...extra },
+  });
+}
+
+function unauthorized(message: string): Response {
+  const description = message.replace(/[^\x20-\x7e]/g, "").replace(/"/g, "'");
+  return json({ error: message, code: "unauthorized" }, 401, {
+    "WWW-Authenticate": `Bearer realm="bot-relay", error="invalid_token", error_description="${description}"`,
+    "Access-Control-Expose-Headers": "WWW-Authenticate",
+  });
+}
+
+function withCors(request: Request, response: Response): Response {
+  const headers = new Headers(response.headers);
+  const origin = request.headers.get("Origin");
+  headers.set("Access-Control-Allow-Origin", origin ?? "*");
+  if (origin) headers.set("Vary", "Origin");
+  headers.set("Access-Control-Expose-Headers", "WWW-Authenticate");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function preflight(request: Request): Response {
+  const origin = request.headers.get("Origin") ?? "*";
+  return new Response(null, {
+    status: 204,
+    headers: {
+      "Access-Control-Allow-Origin": origin,
+      "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+      "Access-Control-Allow-Headers":
+        "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id, X-Owner",
+      "Access-Control-Max-Age": "86400",
+      Vary: "Origin",
+    },
+  });
+}
+
+function allowedHosts(env: Env): string[] {
+  const hosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
+  try {
+    hosts.add(new URL(env.MCP_PUBLIC_URL).hostname);
+  } catch {
+    // MCP_PUBLIC_URL is checked at deploy time. Local default is localhost.
+  }
+  return [...hosts];
+}
+
+async function mcp(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const token = bearer(request);
+  if (!token) return unauthorized("Missing relay token.");
+  if (!TOKEN_SHAPE.test(token)) return unauthorized("That is not a relay token.");
+  const parsed = parseAgentToken(token);
+  if (!parsed) return unauthorized("That is not a relay token.");
+  if (!(await env.DIRECTORY.getByName("owners").has(parsed.owner))) return unauthorized("Unknown token.");
+  const tokenHash = await sha256Hex(token);
+  const hub = env.HUB.getByName(parsed.owner);
+  const agent = await hub.authenticateAgentHash(tokenHash);
+  if (!agent) return unauthorized("Unknown token.");
+  const handler = createMcpHandler(() => createRelayServer(hub, tokenHash), {
+    route: "/mcp",
+    allowedHostnames: allowedHosts(env),
+    allowedOriginHostnames: "*",
+    corsOptions: false,
+    onerror: () => {
+      logEvent({ event: "mcp_error", route: "/mcp", code: "internal" });
+    },
+  });
+  return handler(request, env, ctx);
+}
+
+export { Hub } from "./hub";
+export { Directory } from "./directory";
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    try {
+      if (request.method === "OPTIONS") return preflight(request);
+
+      if (request.method === "GET" && (url.pathname === "/llms.txt" || url.pathname === "/docs")) {
+        return new Response(guideMarkdown(url.origin), {
+          headers: {
+            "content-type": "text/markdown; charset=utf-8",
+            "cache-control": "public, max-age=300",
+          },
+        });
+      }
+
+      if (url.pathname === "/" && request.method === "GET") {
+        return json({
+          name: `${SERVER_NAME} MCP server`,
+          version: SERVER_VERSION,
+          endpoint: `${url.origin}/mcp`,
+          auth: "Authorization: Bearer rly_… (a token from the owner). OAuth for claude.ai and ChatGPT is not enabled yet.",
+          oauth: oauthConfigured(env) ? "configured" : "not_enabled",
+          guide: `${url.origin}/llms.txt`,
+        });
+      }
+
+      if (url.pathname.startsWith("/.well-known/")) {
+        return json(
+          { error: "OAuth is not enabled on this server yet.", code: "oauth_not_enabled" },
+          404,
+        );
+      }
+
+      if (url.pathname.startsWith("/admin")) {
+        return withCors(request, await handleAdmin(request, env));
+      }
+
+      if (url.pathname === "/mcp") {
+        const response = await mcp(request, env, ctx);
+        logEvent({ event: "mcp", route: "/mcp", status: response.status });
+        return withCors(request, response);
+      }
+
+      return json({ error: "Not found.", code: "not_found" }, 404);
+    } catch {
+      logEvent({ event: "request_error", route: routeOf(url.pathname), code: "internal" });
+      return json({ error: "The relay could not complete that.", code: "internal" }, 500);
+    }
+  },
+} satisfies ExportedHandler<Env>;

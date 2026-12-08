@@ -1,0 +1,4 @@
+# Local only. Copy to .dev.vars. At least 16 characters. Never commit .dev.vars.
+# Before a real deploy, remove any local value and run: npx wrangler secret put ADMIN_KEY
+ADMIN_KEY=replace-with-at-least-16-chars
+MCP_PUBLIC_URL=http://localhost:8787

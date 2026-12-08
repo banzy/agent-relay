@@ -1,0 +1,29 @@
+{
+  "name": "bot-relay-mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "start": "wrangler dev",
+    "test": "node scripts/check-no-raw-logs.mjs && vitest run",
+    "demo": "node scripts/demo.mjs",
+    "admin": "node scripts/admin.mjs",
+    "cf-typegen": "wrangler types",
+    "type-check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "^1.4.0",
+    "@modelcontextprotocol/server": "2.3.1",
+    "agents": "0.29.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.4.0",
+    "@modelcontextprotocol/client": "^2.3.1",
+    "@types/node": "^22.19.0",
+    "typescript": "6.0.3",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.169.0"
+  }
+}
